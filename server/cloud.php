@@ -1,0 +1,64 @@
+<?php
+declare(strict_types=1);
+require __DIR__.'/common.php';
+if($_SERVER['REQUEST_METHOD']!=='POST')reply(405);
+if(($_SERVER['CONTENT_TYPE']??'')!=='application/json')reply(415);
+$name=checkName($_SERVER['HTTP_X_PLANNER_USER']??'');
+$action=$_GET['action']??'';
+$base=directory();
+$dir=$base.'/'.$name;
+$file=$dir.'/account.json';
+$auth=in_array($action,['register','login','reset'],true);
+if($auth){
+    $body=json_decode(file_get_contents('php://input',false,null,0,2048),true);
+    $pass=$body['password']??null;
+    if(!is_string($pass)||strlen($pass)<8||strlen($pass)>72||str_contains($pass,"\0"))reply(422);
+    if($action==='register'&&!is_dir($dir)&&!@mkdir($dir,0700)&&!is_dir($dir))reply(500);
+}
+if(!is_dir($dir))reply(401);
+$lock=lockFile($dir.'/lock');
+if($auth){
+    if($action==='register'){
+        if(is_file($file))reply(409);
+        $user=['password'=>password_hash($pass,PASSWORD_DEFAULT),'sessions'=>[]];
+    }else{
+        $user=loadUser($file);
+        if($action==='reset'){
+            if(($user['expires']??0)<time()||!is_string($body['code']??null)||
+               !hash_equals($user['reset'],hash('sha256',$body['code'])))reply(401);
+            $user=['password'=>password_hash($pass,PASSWORD_DEFAULT),'sessions'=>[]];
+        }elseif(!password_verify($pass,$user['password']))reply(401);
+    }
+    $token=bin2hex(random_bytes(32));
+    $user['sessions'][]=hash('sha256',$token);
+    saveUser($file,$user);
+    reply(200,['token'=>$token]);
+}
+$user=loadUser($file);
+$token=hash('sha256',$_SERVER['HTTP_X_PLANNER_TOKEN']??'');
+if(!in_array($token,$user['sessions'],true))reply(401);
+if($action==='logout'){
+    $user['sessions']=array_values(array_diff($user['sessions'],[$token]));
+    saveUser($file,$user);
+    reply(200);
+}
+$dates=array_map(fn($p)=>basename($p,'.json'),glob($dir.'/????-??-??.json'));
+rsort($dates);
+if($action==='list')reply(200,['dates'=>$dates]);
+if($action==='restore'){
+    $day=$_GET['day']??'';
+    if(!in_array($day,$dates,true))reply(404);
+    readfile($dir.'/'.$day.'.json');
+    exit;
+}
+if($action!=='backup')reply(400);
+$raw=file_get_contents('php://input',false,null,0,8388609);
+if(strlen($raw)>8388608)reply(413);
+$data=json_decode($raw,false,16);
+if(($data->version??null)!==1||!is_object($data->timer??null))reply(422);
+foreach(['tasks','study','habits','blocks','events','weekly','monthly'] as $k)
+    if(!is_array($data->$k??null))reply(422);
+$today=(new DateTimeImmutable('now',new DateTimeZone('Asia/Tehran')))->format('Y-m-d');
+putFile($dir.'/'.$today.'.json',$raw);
+foreach(array_slice(array_values(array_diff($dates,[$today])),29) as $old)unlink($dir.'/'.$old.'.json');
+reply(200,['day'=>$today]);
